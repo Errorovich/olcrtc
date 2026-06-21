@@ -298,6 +298,19 @@ func (s *Server) bringUpLink(
 		}
 		s.handleReconnect()
 	})
+	// When the transport reports a new control-plane peer (a fresh client
+	// connected after a previous one left without a clean teardown, before our
+	// liveness timeout fired), rebuild the control smux session and relaunch the
+	// handshake acceptor so the new client can hand-shake without waiting out
+	// the dead session.
+	if changer, ok := ln.(interface{ SetControlPeerChangeCallback(func()) }); ok {
+		changer.SetControlPeerChangeCallback(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			s.reinstallControlSession()
+		})
+	}
 
 	logger.Infof("Connecting transport=%s carrier=%s ...", cfg.Transport, cfg.Carrier)
 	if s.peerLn == nil {
@@ -373,6 +386,63 @@ func (s *Server) installControlSession() {
 	s.sessMu.Lock()
 	s.controlConn = controlConn
 	s.sessMu.Unlock()
+	go s.acceptHandshake(s.baseCtx, controlSess)
+}
+
+// reinstallControlSession rebuilds the isolated control-plane smux session and
+// relaunches the handshake acceptor. It is triggered when the transport reports
+// a new control-plane peer (a fresh client connecting after the previous one
+// left without a clean teardown). Unlike reinstallSession, it leaves the data
+// smux session untouched, so it works in peer-routing mode where the data plane
+// is per-peer and s.session is nil (which makes reinstallSession a no-op).
+func (s *Server) reinstallControlSession() {
+	s.reinstallMu.Lock()
+	defer s.reinstallMu.Unlock()
+
+	s.sessMu.RLock()
+	oldControlConn := s.controlConn
+	oldControlStrm := s.controlStrm
+	oldControlStop := s.controlStop
+	oldSID := s.sessionID
+	s.sessMu.RUnlock()
+
+	// Drop the old control conn first so any stale frames from the previous
+	// peer's smux session are discarded instead of feeding the new session.
+	if oldControlConn != nil {
+		_ = oldControlConn.Close()
+	}
+
+	controlConn := muxconn.NewControl(s.ln, s.cipher)
+	if controlConn == nil {
+		return // transport has no isolated control plane
+	}
+	controlSess, err := smux.Server(controlConn, controlSmuxConfig(linkMaxPayload(s.ln)))
+	if err != nil {
+		logger.Warnf("control smux reinstall failed: %v", err)
+		_ = controlConn.Close()
+		return
+	}
+
+	s.sessMu.Lock()
+	s.controlConn = controlConn
+	s.controlStrm = nil
+	s.controlStop = nil
+	s.sessionID = ""
+	s.deviceID = ""
+	s.sessMu.Unlock()
+
+	if oldControlStop != nil {
+		oldControlStop()
+	}
+	if oldControlStrm != nil {
+		_ = oldControlStrm.Close()
+	}
+	if oldSID != "" {
+		s.onClose(oldSID, "reconnect")
+		s.trackPeerClose(oldSID, "reconnect")
+	}
+
+	logger.Infof("server: control peer changed - reinstalled control session")
 	go s.acceptHandshake(s.baseCtx, controlSess)
 }
 
@@ -961,6 +1031,20 @@ func (s *Server) startControlLoop(ctx context.Context, sess *smux.Session, strea
 			logger.Warnf("server control stream ended: %v", err)
 		}
 		s.recordReconnect()
+
+		// Peer-routing mode: the carrier is shared across many peers and has its
+		// own reconnect watchdog (SetReconnectCallback). A single peer's control
+		// loop ending means *that* client's link died, not the shared carrier -
+		// rebuilding the carrier here would drop every other peer and race the
+		// control-peer-change detection that rebuilds the control session when
+		// the next client appears. The old session is torn down either by that
+		// detection (which cancels this loop's context) or, if no successor
+		// arrives, left to be replaced on the next connect. So just exit.
+		if s.peerLn != nil {
+			logger.Infof("server: control stream ended (peer-routing, session=%s) - awaiting next peer", s.currentSessionID())
+			return
+		}
+
 		logger.Infof("server reconnect reason=liveness - reinstalling smux session")
 		s.resetLinkPeer()
 		s.reinstallSession(sess)

@@ -139,6 +139,13 @@ type streamTransport struct {
 	epochMu      sync.RWMutex
 	localEpoch   uint32
 	peerEpoch    atomic.Uint32
+	// peerControlEpoch latches the remote's control-plane epoch. A change
+	// signals the remote restarted its control session (e.g. a new client
+	// connected after a previous one departed), which requires resetting our
+	// control KCP so the new peer's fresh sequence numbers are accepted.
+	peerControlEpoch    atomic.Uint32
+	controlPeerChangeMu sync.Mutex
+	onControlPeerChange func()
 
 	kcp           *kcpRuntime
 	kcpMu         sync.RWMutex
@@ -1000,6 +1007,21 @@ func (p *streamTransport) handleControlFrame(peerEpoch uint32, kcpPayload []byte
 	if peerEpoch == p.controlEpochValue() {
 		return // discard loopback: the SFU echoes our own outbound frames back
 	}
+
+	// Latch the remote control epoch. A different non-loopback control epoch
+	// means the remote restarted its control session - typically a new client
+	// connecting after the previous one departed without a clean teardown (the
+	// peer's liveness timeout is tens of seconds). Our long-lived control KCP
+	// still holds the previous peer's sequence state and would silently drop
+	// the new peer's fresh KCP stream (its low sequence numbers look like
+	// already-acked duplicates), so the handshake welcome never goes out. Reset
+	// the control plane on change so the new peer can hand-shake immediately.
+	if prev := p.peerControlEpoch.Load(); prev == 0 {
+		p.peerControlEpoch.CompareAndSwap(0, peerEpoch)
+	} else if prev != peerEpoch && p.peerControlEpoch.CompareAndSwap(prev, peerEpoch) {
+		p.resetControlPeer(prev, peerEpoch)
+	}
+
 	if len(kcpPayload) == 0 {
 		return // control keepalive, nothing to deliver
 	}
@@ -1009,6 +1031,33 @@ func (p *streamTransport) handleControlFrame(peerEpoch uint32, kcpPayload []byte
 	if crt != nil {
 		crt.deliver(kcpPayload)
 	}
+}
+
+// SetControlPeerChangeCallback registers a callback invoked when the remote's
+// control-plane epoch changes (a new peer took over the control session). The
+// upper layer uses it to rebuild its control smux session and relaunch the
+// handshake acceptor. Safe to call before or after Connect.
+func (p *streamTransport) SetControlPeerChangeCallback(cb func()) {
+	p.controlPeerChangeMu.Lock()
+	p.onControlPeerChange = cb
+	p.controlPeerChangeMu.Unlock()
+}
+
+// resetControlPeer reacts to the remote's control epoch changing. It first
+// notifies the upper layer (which rebuilds its control smux session and
+// re-points the control-plane OnData callback), then rebuilds the local control
+// KCP so the new peer's fresh sequence numbers are accepted. Ordering matters:
+// the smux/OnData rebuild must land before the fresh KCP starts delivering the
+// new peer's reassembled bytes, otherwise they would feed the dead session.
+func (p *streamTransport) resetControlPeer(prev, next uint32) {
+	logger.Infof("vp8channel: control peer changed old=0x%08x new=0x%08x - resetting control plane", prev, next)
+	p.controlPeerChangeMu.Lock()
+	cb := p.onControlPeerChange
+	p.controlPeerChangeMu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	p.restartControlKCP()
 }
 
 // handlePeerFrame routes incoming KCP data to a per-peer KCP runtime,

@@ -393,3 +393,69 @@ func TestHandleIncomingFrameEpochFilteringAndReconnect(t *testing.T) {
 		t.Fatalf("peer epoch not re-latched: got %d want 2", tr.peerEpoch.Load())
 	}
 }
+
+// TestControlPeerChangeResetsControlPlane verifies that a change in the remote
+// control-plane epoch (a fresh client taking over the control session) latches
+// the new epoch, fires the change callback once, and restarts the control KCP
+// so the new peer's fresh sequence numbers are accepted. Without this, a long-
+// lived server keeps stale control-KCP state and the second client's handshake
+// welcome never goes out (reconnect deadlock).
+func TestControlPeerChangeResetsControlPlane(t *testing.T) {
+	changeCalls := 0
+	tr := &streamTransport{
+		stream:          &fakeVideoStream{canSend: true},
+		outbound:        make(chan []byte, 16),
+		controlOutbound: make(chan []byte, 16),
+		closeCh:         make(chan struct{}),
+		writerDone:      make(chan struct{}),
+		bindingToken:    bindingToken("client"),
+		localEpoch:      0x100,
+	}
+	defer func() { _ = tr.Close() }()
+	tr.SetControlPeerChangeCallback(func() { changeCalls++ })
+
+	mkControlFrame := func(epoch uint32, payload []byte) []byte {
+		frame := make([]byte, epochHdrLen+len(payload))
+		copy(frame, vp8Keepalive)
+		binary.BigEndian.PutUint32(frame[tokenOff:epochOff], tr.bindingToken)
+		binary.BigEndian.PutUint32(frame[epochOff:crcOff], epoch)
+		binary.BigEndian.PutUint32(frame[crcOff:epochHdrLen], epochCRC(tr.bindingToken, epoch))
+		copy(frame[epochHdrLen:], payload)
+		return frame
+	}
+
+	const (
+		peerA uint32 = 0x000000AA | controlEpochFlag
+		peerB uint32 = 0x000000BB | controlEpochFlag
+	)
+
+	// First control peer latches without triggering a reset.
+	tr.handleIncomingFrame(mkControlFrame(peerA, nil))
+	if got := tr.peerControlEpoch.Load(); got != peerA {
+		t.Fatalf("control epoch not latched: got 0x%08x want 0x%08x", got, peerA)
+	}
+	if changeCalls != 0 {
+		t.Fatalf("first control peer should not trigger change, got %d", changeCalls)
+	}
+
+	// Same peer again: still no reset.
+	tr.handleIncomingFrame(mkControlFrame(peerA, nil))
+	if changeCalls != 0 {
+		t.Fatalf("same control peer should not trigger change, got %d", changeCalls)
+	}
+
+	// A new control peer epoch triggers exactly one reset + re-latch.
+	tr.handleIncomingFrame(mkControlFrame(peerB, nil))
+	if got := tr.peerControlEpoch.Load(); got != peerB {
+		t.Fatalf("control epoch not re-latched: got 0x%08x want 0x%08x", got, peerB)
+	}
+	if changeCalls != 1 {
+		t.Fatalf("new control peer should trigger exactly one change, got %d", changeCalls)
+	}
+	tr.controlKCPMu.RLock()
+	ck := tr.controlKCP
+	tr.controlKCPMu.RUnlock()
+	if ck == nil {
+		t.Fatal("control KCP should be (re)started after peer change")
+	}
+}
